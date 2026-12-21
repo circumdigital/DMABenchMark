@@ -1,5 +1,7 @@
 # DMA 排行榜 API
 
+生产环境接口、请求示例和错误码请见 [线上 API 文档](API.md)。
+
 使用 Hono、TypeScript、Drizzle ORM、SQLite（libSQL）和 Zod。Vercel 使用 src/index.ts 作为 Hono 入口。
 
 ## 部署
