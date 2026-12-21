@@ -5,7 +5,7 @@
 ## 部署
 
 1. 使用 Node.js 22，在项目根目录执行 npm ci。复制 .env.example 为 .env。
-2. 本地使用 DATABASE_URL=file:leaderboard.db，DATABASE_AUTH_TOKEN 留空。Vercel 的临时文件无法跨实例持久保存，部署时在 Turso 创建数据库，将 DATABASE_URL 设为 libsql:// 开头的数据库地址，将 DATABASE_AUTH_TOKEN 设为该库的访问令牌。每次切换目标库后，在本地使用对应的 .env 执行 npm run db:migrate 创建表和索引。
+2. 本地使用 DATABASE_URL=file:leaderboard.db，DATABASE_AUTH_TOKEN 留空。Vercel 的临时文件无法跨实例持久保存，部署时在 Turso 创建数据库，集成会自动设置 TURSO_DATABASE_URL 和 TURSO_AUTH_TOKEN。每次切换目标库后，在本地的 .env 使用相同 TURSO_DATABASE_URL 和 TURSO_AUTH_TOKEN，执行 npm run db:migrate 创建表和索引。
 3. 分别生成 SUBMIT_TOKEN、ADMIN_TOKEN 和 HWID_SECRET。以下命令每次生成一个值，执行三次。HWID_SECRET 需要长期保存，更换会导致旧设备被识别成新设备。
 
 ~~~sh

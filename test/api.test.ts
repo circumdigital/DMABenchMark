@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createClient } from '@libsql/client'
 import { drizzle } from 'drizzle-orm/libsql'
 import { migrate } from 'drizzle-orm/libsql/migrator'
-import { createApp } from '../src/app.js'
+import { createApp } from '../src/leaderboard.js'
 
 test('leaderboard permissions, ranking and atomic personal bests', async t => {
   const client = createClient({ url: 'file::memory:' })

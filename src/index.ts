@@ -1,11 +1,12 @@
 import 'dotenv/config'
 import { createClient } from '@libsql/client'
 import { drizzle } from 'drizzle-orm/libsql'
-import { createApp } from './app.js'
+import { Hono } from 'hono'
+import { createApp } from './leaderboard.js'
 
 const client = createClient({
-  url: process.env.DATABASE_URL ?? 'file:leaderboard.db',
-  authToken: process.env.DATABASE_AUTH_TOKEN || undefined,
+  url: process.env.TURSO_DATABASE_URL || process.env.DATABASE_URL || 'file:leaderboard.db',
+  authToken: process.env.TURSO_AUTH_TOKEN || process.env.DATABASE_AUTH_TOKEN || undefined,
 })
-const app = createApp(drizzle(client), process.env)
+const app: Hono = createApp(drizzle(client), process.env)
 export default app
