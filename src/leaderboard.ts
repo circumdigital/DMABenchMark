@@ -1,10 +1,11 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
-import { and, desc, eq, sql } from 'drizzle-orm'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { Client } from '@libsql/client'
+import { and, desc, eq, lt, sql } from 'drizzle-orm'
 import type { LibSQLDatabase } from 'drizzle-orm/libsql'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
-import { scores } from './schema.js'
+import { challenges, rateLimits, scores } from './schema.js'
 
 const type = z.string().regex(/^[a-z0-9_-]{1,40}$/)
 const name = z.string().trim().min(1).max(32).regex(/^[^\p{Cc}\p{Cf}]+$/u)
@@ -12,6 +13,7 @@ const score = z.number().nonnegative()
 const submission = z.strictObject({
   type, name, score,
   hwid: z.string().trim().min(1).max(256).regex(/^[!-~]+$/),
+  challenge: z.string().regex(/^[a-f0-9]{64}$/),
 })
 const edit = z.strictObject({ name, score }).partial()
   .refine(data => data.name !== undefined || data.score !== undefined)
@@ -22,25 +24,55 @@ const page = z.object({
 })
 const secret = z.string().regex(/^[A-Za-z0-9_-]{32,128}$/)
 const config = z.object({
-  SUBMIT_TOKEN: secret,
   ADMIN_TOKEN: secret,
   HWID_SECRET: secret,
   SCORE_LIMITS: z.string(),
-}).refine(env => new Set([env.SUBMIT_TOKEN, env.ADMIN_TOKEN, env.HWID_SECRET]).size === 3)
+}).refine(env => env.ADMIN_TOKEN !== env.HWID_SECRET)
 const { id, time, hwid } = scores
 const fields = { id, time, type: scores.type, name: scores.name, score: scores.score }
+const challengeTtlMs = 90_000
+const rateWindowMs = 60_000
+const rateLimitCount = 60
 
-export function createApp(db: LibSQLDatabase, env: NodeJS.ProcessEnv) {
+export function createApp(db: LibSQLDatabase, client: Client, env: NodeJS.ProcessEnv) {
   const settings = config.parse(env)
   const limits = z.record(type, z.number().positive()).parse(JSON.parse(settings.SCORE_LIMITS))
   const app = new Hono().basePath('/api/leaderboard')
+  const getClientIp = (forwarded: string | undefined, real: string | undefined) => {
+    const address = real?.trim() || forwarded?.split(',')[0]?.trim() || 'unknown'
+    return address.slice(0, 128)
+  }
+  const consumeRateLimit = async (ip: string) => {
+    const now = Date.now()
+    const bucket = createHmac('sha256', settings.HWID_SECRET)
+      .update('ip:' + ip + ':' + Math.floor(now / rateWindowMs)).digest('hex')
+    await client.execute({
+      sql: 'delete from submission_rate_limits where expiresAt < ?',
+      args: [now],
+    })
+    const result = await client.execute({
+      sql: 'insert into submission_rate_limits (bucket, count, expiresAt) values (?, 1, ?) on conflict (bucket) do update set count = submission_rate_limits.count + 1 where submission_rate_limits.count < ? returning count',
+      args: [bucket, now + rateWindowMs, rateLimitCount],
+    })
+    return result.rows.length > 0
+  }
   app.onError((error, c) => {
-    console.error('Leaderboard request failed', error.name)
+    console.error('Leaderboard request failed', error)
     return c.json({ error: 'internal_error' }, 500)
   })
   app.use('*', async (c, next) => {
     if (['POST', 'PATCH', 'DELETE'].includes(c.req.method)) {
-      const token = c.req.method === 'POST' ? settings.SUBMIT_TOKEN : settings.ADMIN_TOKEN
+      if (c.req.method === 'POST') {
+        if (c.req.path.endsWith('/challenge')) {
+          await next()
+          return
+        }
+        const ip = getClientIp(c.req.header('x-forwarded-for'), c.req.header('x-real-ip'))
+        if (!(await consumeRateLimit(ip))) return c.json({ error: 'rate_limited' }, 429)
+        await next()
+        return
+      }
+      const token = settings.ADMIN_TOKEN
       const expected = Buffer.from('Bearer ' + token)
       const received = Buffer.from(c.req.header('authorization') ?? '')
       if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
@@ -60,6 +92,28 @@ export function createApp(db: LibSQLDatabase, env: NodeJS.ProcessEnv) {
     return c.json(rows)
   })
 
+  app.post('/challenge', async c => {
+    const ip = getClientIp(c.req.header('x-forwarded-for'), c.req.header('x-real-ip'))
+    const ipHash = createHmac('sha256', settings.HWID_SECRET).update('challenge-ip:' + ip).digest('hex')
+    const now = Date.now()
+    await db.delete(challenges).where(lt(challenges.expiresAt, now))
+    const bucket = createHmac('sha256', settings.HWID_SECRET)
+      .update('ip:' + ip + ':' + Math.floor(now / rateWindowMs)).digest('hex')
+    const limited = await client.execute({
+      sql: 'insert into submission_rate_limits (bucket, count, expiresAt) values (?, 1, ?) on conflict (bucket) do update set count = submission_rate_limits.count + 1 where submission_rate_limits.count < ? returning count',
+      args: [bucket, now + rateWindowMs, rateLimitCount],
+    })
+    if (!limited.rows.length) return c.json({ error: 'rate_limited' }, 429)
+    const challenge = randomBytes(32).toString('hex')
+    const tokenHash = createHash('sha256').update(challenge).digest('hex')
+    const created = await client.execute({
+      sql: 'insert into submission_challenges (tokenHash, ipHash, expiresAt) select ?, ?, ? where (select count(*) from submission_challenges where ipHash = ? and expiresAt >= ?) < 10 returning tokenHash',
+      args: [tokenHash, ipHash, now + challengeTtlMs, ipHash, now],
+    })
+    if (!created.rows.length) return c.json({ error: 'too_many_pending_challenges' }, 429)
+    return c.json({ challenge, expiresIn: challengeTtlMs / 1000 }, 201)
+  })
+
   app.use('/:id', async (c, next) => {
     if (!z.uuid().safeParse(c.req.param('id')).success) return c.json({ error: 'invalid_id' }, 400)
     await next()
@@ -76,7 +130,16 @@ export function createApp(db: LibSQLDatabase, env: NodeJS.ProcessEnv) {
     if (!Object.hasOwn(limits, data.type) || data.score > limits[data.type]) {
       return c.json({ error: 'invalid_type_or_score' }, 422)
     }
+    const tokenHash = createHash('sha256').update(data.challenge).digest('hex')
+    const ip = getClientIp(c.req.header('x-forwarded-for'), c.req.header('x-real-ip'))
+    const ipHash = createHmac('sha256', settings.HWID_SECRET).update('challenge-ip:' + ip).digest('hex')
     const device = createHmac('sha256', settings.HWID_SECRET).update(data.hwid.toLowerCase()).digest('hex')
+    const [validChallenge] = await db.delete(challenges).where(and(
+      eq(challenges.tokenHash, tokenHash),
+      eq(challenges.ipHash, ipHash),
+      sql`${challenges.expiresAt} >= ${Date.now()}`,
+    )).returning({ tokenHash: challenges.tokenHash })
+    if (!validChallenge) return c.json({ error: 'invalid_or_expired_challenge' }, 400)
     const [row] = await db.insert(scores).values({ ...data, hwid: device })
       .onConflictDoUpdate({
         target: [scores.type, hwid],

@@ -14,3 +14,15 @@ export const scores = sqliteTable('leaderboard', {
   index('ranking_idx').on(table.type, sql`score desc`, table.time, table.id),
   check('valid_score', sql`${table.score} between 0 and 1.7976931348623157e308`),
 ])
+
+export const challenges = sqliteTable('submission_challenges', {
+  tokenHash: text().primaryKey(),
+  ipHash: text().notNull(),
+  expiresAt: integer().notNull(),
+})
+
+export const rateLimits = sqliteTable('submission_rate_limits', {
+  bucket: text().primaryKey(),
+  count: integer().notNull(),
+  expiresAt: integer().notNull(),
+})

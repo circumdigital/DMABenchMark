@@ -1,0 +1,1 @@
+ALTER TABLE `submission_challenges` ADD `ipHash` text NOT NULL;
